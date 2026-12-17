@@ -43,6 +43,11 @@ on:
         required: false
         type: string
         default: 'sbom-cyclonedx'
+      upload_code_scanning:
+        description: "Upload SARIF to GitHub Code Scanning: auto (public repos only), true, or false"
+        required: false
+        type: string
+        default: 'auto'
       tooling_ref:
         description: Git ref of craetive-australia/.github to load scanner pins and helper scripts from
         required: false
@@ -95,6 +100,8 @@ jobs:
           INPUT_GITLEAKS_CONFIG: ${{ inputs.gitleaks_config }}
           INPUT_TRIVY_IGNOREFILE: ${{ inputs.trivy_ignorefile }}
           INPUT_GENERATE_SBOM: ${{ inputs.generate_sbom }}
+          INPUT_UPLOAD_CODE_SCANNING: ${{ inputs.upload_code_scanning }}
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
         run: |
@@ -213,6 +220,17 @@ jobs:
             fi
           fi
 
+          # 6. Code Scanning SARIF upload decision
+          UPLOAD_CS=false
+          if [ "$INPUT_UPLOAD_CODE_SCANNING" = "true" ]; then
+            UPLOAD_CS=true
+          elif [ "$INPUT_UPLOAD_CODE_SCANNING" = "auto" ]; then
+            IS_PRIVATE=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.private' 2>/dev/null || echo "true")
+            if [ "$IS_PRIVATE" = "false" ]; then
+              UPLOAD_CS=true
+            fi
+          fi
+
           echo "semgrep_configs=${SEMGREP_CONFIGS}" >> "$GITHUB_OUTPUT"
           echo "all_excludes=${ALL_EXCLUDES}" >> "$GITHUB_OUTPUT"
           echo "run_checkov=${RUN_CHECKOV}" >> "$GITHUB_OUTPUT"
@@ -220,6 +238,7 @@ jobs:
           echo "gitleaks_config=${GITLEAKS_CFG}" >> "$GITHUB_OUTPUT"
           echo "trivy_ignorefile=${TRIVY_IGN}" >> "$GITHUB_OUTPUT"
           echo "run_sbom=${RUN_SBOM}" >> "$GITHUB_OUTPUT"
+          echo "upload_code_scanning=${UPLOAD_CS}" >> "$GITHUB_OUTPUT"
 
           echo "Detected Semgrep configs: ${SEMGREP_CONFIGS}"
           echo "Excludes: ${ALL_EXCLUDES}"
@@ -227,6 +246,7 @@ jobs:
           echo "Gitleaks config: ${GITLEAKS_CFG}"
           echo "Trivy ignorefile: ${TRIVY_IGN:-<none>}"
           echo "Generate SBOM: ${RUN_SBOM}"
+          echo "Upload Code Scanning SARIF: ${UPLOAD_CS}"
 
       - name: Run Gitleaks Secret Scan (Git History & Working Tree)
         id: gitleaks
@@ -403,7 +423,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload Gitleaks Git SARIF to GitHub Code Scanning
-        if: always() && hashFiles('results/gitleaks-git.sarif') != ''
+        if: always() && steps.detect.outputs.upload_code_scanning == 'true' && hashFiles('results/gitleaks-git.sarif') != ''
         continue-on-error: true
         uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
@@ -411,7 +431,7 @@ jobs:
           category: gitleaks-git
 
       - name: Upload Gitleaks Dir SARIF to GitHub Code Scanning
-        if: always() && hashFiles('results/gitleaks-dir.sarif') != ''
+        if: always() && steps.detect.outputs.upload_code_scanning == 'true' && hashFiles('results/gitleaks-dir.sarif') != ''
         continue-on-error: true
         uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
@@ -419,7 +439,7 @@ jobs:
           category: gitleaks-dir
 
       - name: Upload Semgrep SARIF to GitHub Code Scanning
-        if: always() && hashFiles('results/semgrep.sarif') != ''
+        if: always() && steps.detect.outputs.upload_code_scanning == 'true' && hashFiles('results/semgrep.sarif') != ''
         continue-on-error: true
         uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
@@ -427,7 +447,7 @@ jobs:
           category: semgrep
 
       - name: Upload Trivy SARIF to GitHub Code Scanning
-        if: always() && hashFiles('results/trivy.sarif') != ''
+        if: always() && steps.detect.outputs.upload_code_scanning == 'true' && hashFiles('results/trivy.sarif') != ''
         continue-on-error: true
         uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
@@ -435,7 +455,7 @@ jobs:
           category: trivy
 
       - name: Upload Checkov SARIF to GitHub Code Scanning
-        if: always() && hashFiles('results/checkov.sarif') != ''
+        if: always() && steps.detect.outputs.upload_code_scanning == 'true' && hashFiles('results/checkov.sarif') != ''
         continue-on-error: true
         uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:

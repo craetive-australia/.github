@@ -26,9 +26,9 @@ inputs:
     required: false
     default: 'true'
   upload_sarif:
-    description: Upload SARIF report to GitHub Code Scanning (best-effort)
+    description: "Upload SARIF report to GitHub Code Scanning: auto (public repos only), true, or false"
     required: false
-    default: 'true'
+    default: 'auto'
 
 runs:
   using: composite
@@ -178,7 +178,7 @@ runs:
         if-no-files-found: warn
 
     - name: Upload Container SARIF to GitHub Code Scanning
-      if: always() && inputs.upload_sarif == 'true'
+      if: always() && (inputs.upload_sarif == 'true' || (inputs.upload_sarif == 'auto' && github.event.repository.private == false))
       continue-on-error: true
       uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
       with:

@@ -40,6 +40,7 @@ jobs:
 - `trivy_ignorefile`: Optional `.trivyignore` path (auto-detected if `.trivyignore` exists).
 - `generate_sbom`: `auto` (default: `main`/`live`/tags/schedule/dispatch), `true`, or `false`.
 - `sbom_artifact_name`: Artifact name for CycloneDX JSON SBOM (default `sbom-cyclonedx`).
+- `upload_code_scanning`: `auto` (default: uploads SARIF to Code Scanning on public repos, skips GHAS 403 on private GitHub Free repos while always keeping 30-day Actions SARIF artifacts), `true`, or `false`.
 
 ### 2. `reusable-dast-zap.yml` — OWASP ZAP Full Scan
 
