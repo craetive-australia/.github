@@ -1,0 +1,410 @@
+name: Centralised Security Scan (SAST, IaC, SCA, Secrets & SBOM)
+
+on:
+  workflow_call:
+    inputs:
+      semgrep_configs:
+        description: Optional space-separated Semgrep configs (leave empty for automatic stack detection)
+        required: false
+        type: string
+        default: ''
+      exclude_paths:
+        description: Optional comma-separated extra paths/globs to exclude from Semgrep, Trivy, and Checkov
+        required: false
+        type: string
+        default: ''
+      enable_checkov:
+        description: "Run Checkov IaC/GHA scanner: auto (Terraform/Dockerfile repos), true, or false"
+        required: false
+        type: string
+        default: 'auto'
+      gitleaks_config:
+        description: Optional path to Gitleaks config (defaults to repo .gitleaks.toml or org default)
+        required: false
+        type: string
+        default: ''
+      gitleaks_max_archive_depth:
+        description: Maximum archive traversal depth for gitleaks dir
+        required: false
+        type: string
+        default: '2'
+      trivy_ignorefile:
+        description: Optional path to .trivyignore (auto-uses repo .trivyignore if present)
+        required: false
+        type: string
+        default: ''
+      generate_sbom:
+        description: "Generate CycloneDX JSON SBOM via Trivy: auto (main/live/tags/schedule/dispatch), true, or false"
+        required: false
+        type: string
+        default: 'auto'
+      sbom_artifact_name:
+        description: Artifact name for generated CycloneDX SBOM
+        required: false
+        type: string
+        default: 'sbom-cyclonedx'
+      tooling_ref:
+        description: Git ref of craetive-australia/.github to load scanner pins and helper scripts from
+        required: false
+        type: string
+        default: 'v1'
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+jobs:
+  security-scan:
+    name: Secrets, SAST, IaC & SCA
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Caller Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout Central Security Tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: craetive-australia/.github
+          ref: ${{ inputs.tooling_ref }}
+          path: .security-tooling
+          persist-credentials: false
+
+      - name: Relocate Tooling Outside Workspace
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/security-tooling"
+          mv .security-tooling "$RUNNER_TEMP/security-tooling"
+          mkdir -p results "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Detect Repository Stack and Scanner Configuration
+        id: detect
+        env:
+          INPUT_SEMGREP_CONFIGS: ${{ inputs.semgrep_configs }}
+          INPUT_EXCLUDE_PATHS: ${{ inputs.exclude_paths }}
+          INPUT_ENABLE_CHECKOV: ${{ inputs.enable_checkov }}
+          INPUT_GITLEAKS_CONFIG: ${{ inputs.gitleaks_config }}
+          INPUT_TRIVY_IGNOREFILE: ${{ inputs.trivy_ignorefile }}
+          INPUT_GENERATE_SBOM: ${{ inputs.generate_sbom }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+
+          # 1. Semgrep rulesets
+          if [ -n "$INPUT_SEMGREP_CONFIGS" ]; then
+            SEMGREP_CONFIGS="$INPUT_SEMGREP_CONFIGS"
+          else
+            configs=("p/default")
+            has_ts_node=false
+            has_react=false
+            has_rust=false
+            has_python=false
+            has_terraform=false
+            has_dockerfile=false
+            has_ruby=false
+
+            if [ -f "package.json" ] || find . -maxdepth 4 -not -path '*/.git/*' -not -path '*/node_modules/*' \( -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.mjs' \) -print -quit | grep -q .; then
+              has_ts_node=true
+            fi
+            if ([ -f "package.json" ] && grep -q '"react"' package.json) || find . -maxdepth 4 -not -path '*/.git/*' -not -path '*/node_modules/*' \( -name '*.tsx' -o -name '*.jsx' \) -print -quit | grep -q .; then
+              has_react=true
+            fi
+            if [ -f "Cargo.toml" ] || find . -maxdepth 4 -not -path '*/.git/*' -not -path '*/target/*' -name '*.rs' -print -quit | grep -q .; then
+              has_rust=true
+            fi
+            if [ -f "pyproject.toml" ] || [ -f "requirements.txt" ] || find . -maxdepth 4 -not -path '*/.git/*' -not -path '*/.venv/*' -name '*.py' -print -quit | grep -q .; then
+              has_python=true
+            fi
+            if find . -maxdepth 4 -not -path '*/.git/*' -not -path '*/.terraform/*' -name '*.tf' -print -quit | grep -q .; then
+              has_terraform=true
+            fi
+            if find . -maxdepth 3 -not -path '*/.git/*' \( -name 'Dockerfile' -o -name 'Dockerfile.*' \) -print -quit | grep -q .; then
+              has_dockerfile=true
+            fi
+            if find . -maxdepth 4 -not -path '*/.git/*' -name '*.rb' -print -quit | grep -q .; then
+              has_ruby=true
+            fi
+
+            [ "$has_ts_node" = true ] && configs+=("p/typescript" "p/nodejs")
+            [ "$has_react" = true ] && configs+=("p/react")
+            [ "$has_rust" = true ] && configs+=("p/rust")
+            [ "$has_python" = true ] && configs+=("p/python")
+            [ "$has_terraform" = true ] && configs+=("p/terraform")
+            [ "$has_dockerfile" = true ] && configs+=("p/dockerfile")
+            [ "$has_ruby" = true ] && configs+=("p/ruby")
+
+            SEMGREP_CONFIGS="${configs[*]}"
+          fi
+
+          # 2. Checkov enablement & frameworks
+          has_tf_files=false
+          has_docker_files=false
+          if find . -maxdepth 4 -not -path '*/.git/*' -not -path '*/.terraform/*' -name '*.tf' -print -quit | grep -q .; then
+            has_tf_files=true
+          fi
+          if find . -maxdepth 3 -not -path '*/.git/*' \( -name 'Dockerfile' -o -name 'Dockerfile.*' \) -print -quit | grep -q .; then
+            has_docker_files=true
+          fi
+
+          RUN_CHECKOV=false
+          checkov_fws=()
+          if [ "$INPUT_ENABLE_CHECKOV" = "true" ]; then
+            RUN_CHECKOV=true
+            [ "$has_tf_files" = true ] && checkov_fws+=("terraform")
+            [ "$has_docker_files" = true ] && checkov_fws+=("dockerfile")
+            checkov_fws+=("github_actions")
+          elif [ "$INPUT_ENABLE_CHECKOV" = "auto" ]; then
+            if [ "$has_tf_files" = true ] || [ "$has_docker_files" = true ]; then
+              RUN_CHECKOV=true
+              [ "$has_tf_files" = true ] && checkov_fws+=("terraform")
+              [ "$has_docker_files" = true ] && checkov_fws+=("dockerfile")
+              checkov_fws+=("github_actions")
+            fi
+          fi
+          CHECKOV_FRAMEWORKS=$(IFS=','; echo "${checkov_fws[*]}")
+
+          # 3. Exclude paths
+          BASE_EXCLUDES="node_modules,dist,dist-ssr,target,.terraform,.firebase,.venv,__pycache__,android/app/src/main/assets,ios/App/App/public,results"
+          if [ -n "$INPUT_EXCLUDE_PATHS" ]; then
+            ALL_EXCLUDES="${BASE_EXCLUDES},${INPUT_EXCLUDE_PATHS}"
+          else
+            ALL_EXCLUDES="${BASE_EXCLUDES}"
+          fi
+
+          # 4. Gitleaks config & Trivy ignorefile
+          if [ -n "$INPUT_GITLEAKS_CONFIG" ]; then
+            GITLEAKS_CFG="$INPUT_GITLEAKS_CONFIG"
+          elif [ -f ".gitleaks.toml" ]; then
+            GITLEAKS_CFG=".gitleaks.toml"
+          else
+            GITLEAKS_CFG="$RUNNER_TEMP/security-tooling/config/gitleaks-default.toml"
+          fi
+
+          TRIVY_IGN=""
+          if [ -n "$INPUT_TRIVY_IGNOREFILE" ]; then
+            TRIVY_IGN="$INPUT_TRIVY_IGNOREFILE"
+          elif [ -f ".trivyignore" ]; then
+            TRIVY_IGN=".trivyignore"
+          fi
+
+          # 5. SBOM generation decision
+          RUN_SBOM=false
+          if [ "$INPUT_GENERATE_SBOM" = "true" ]; then
+            RUN_SBOM=true
+          elif [ "$INPUT_GENERATE_SBOM" = "auto" ]; then
+            if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              RUN_SBOM=true
+            elif [ "$EVENT_NAME" = "push" ]; then
+              case "$GITHUB_REF_FULL" in
+                refs/heads/main|refs/heads/live|refs/tags/*)
+                  RUN_SBOM=true
+                  ;;
+              esac
+            fi
+          fi
+
+          echo "semgrep_configs=${SEMGREP_CONFIGS}" >> "$GITHUB_OUTPUT"
+          echo "all_excludes=${ALL_EXCLUDES}" >> "$GITHUB_OUTPUT"
+          echo "run_checkov=${RUN_CHECKOV}" >> "$GITHUB_OUTPUT"
+          echo "checkov_frameworks=${CHECKOV_FRAMEWORKS}" >> "$GITHUB_OUTPUT"
+          echo "gitleaks_config=${GITLEAKS_CFG}" >> "$GITHUB_OUTPUT"
+          echo "trivy_ignorefile=${TRIVY_IGN}" >> "$GITHUB_OUTPUT"
+          echo "run_sbom=${RUN_SBOM}" >> "$GITHUB_OUTPUT"
+
+          echo "Detected Semgrep configs: ${SEMGREP_CONFIGS}"
+          echo "Excludes: ${ALL_EXCLUDES}"
+          echo "Run Checkov: ${RUN_CHECKOV} (${CHECKOV_FRAMEWORKS})"
+          echo "Gitleaks config: ${GITLEAKS_CFG}"
+          echo "Trivy ignorefile: ${TRIVY_IGN:-<none>}"
+          echo "Generate SBOM: ${RUN_SBOM}"
+
+      - name: Run Gitleaks Secret Scan (Git History & Working Tree)
+        id: gitleaks
+        env:
+          GITLEAKS_CONFIG: ${{ steps.detect.outputs.gitleaks_config }}
+          MAX_ARCHIVE_DEPTH: ${{ inputs.gitleaks_max_archive_depth }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source "$RUNNER_TEMP/security-tooling/scanners/versions.env"
+
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o "$RUNNER_TEMP/gitleaks.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/bin" gitleaks
+          rm -f "$RUNNER_TEMP/gitleaks.tar.gz"
+
+          set +e
+          gitleaks git . --config "$GITLEAKS_CONFIG" --redact \
+            --report-format sarif --report-path results/gitleaks-git.sarif --exit-code 1
+          GIT_RC=$?
+
+          gitleaks dir . --config "$GITLEAKS_CONFIG" --redact \
+            --max-archive-depth "$MAX_ARCHIVE_DEPTH" \
+            --report-format sarif --report-path results/gitleaks-dir.sarif --exit-code 1
+          DIR_RC=$?
+          set -e
+
+          if [ "$GIT_RC" -eq 0 ]; then
+            echo "git_outcome=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "git_outcome=failure" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$DIR_RC" -eq 0 ]; then
+            echo "dir_outcome=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir_outcome=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$GIT_RC" -ne 0 ] || [ "$DIR_RC" -ne 0 ]; then
+            echo "::error::Gitleaks detected secrets (git_rc=${GIT_RC}, dir_rc=${DIR_RC})."
+            exit 1
+          fi
+
+      - name: Run Semgrep OSS SAST Scan (Single Pass)
+        id: semgrep
+        if: ${{ !cancelled() }}
+        env:
+          SEMGREP_CONFIGS: ${{ steps.detect.outputs.semgrep_configs }}
+          ALL_EXCLUDES: ${{ steps.detect.outputs.all_excludes }}
+        run: |
+          set -euo pipefail
+          SEMGREP_PIN=$(grep -E '^semgrep==' "$RUNNER_TEMP/security-tooling/scanners/requirements.txt")
+          python -m pip install --upgrade pip "$SEMGREP_PIN"
+
+          args=()
+          for cfg in $SEMGREP_CONFIGS; do
+            args+=(--config "$cfg")
+          done
+          IFS=',' read -ra EXCL_ARR <<< "$ALL_EXCLUDES"
+          for ex in "${EXCL_ARR[@]}"; do
+            [ -n "$ex" ] && args+=(--exclude "$ex")
+          done
+
+          semgrep scan "${args[@]}" \
+            --metrics=off \
+            --disable-version-check \
+            --sarif-output=results/semgrep.sarif \
+            --error \
+            --severity ERROR
+
+      - name: Run Trivy IaC, SCA & SBOM Scan (Single Pass)
+        id: trivy
+        if: ${{ !cancelled() }}
+        env:
+          ALL_EXCLUDES: ${{ steps.detect.outputs.all_excludes }}
+          TRIVY_IGNOREFILE: ${{ steps.detect.outputs.trivy_ignorefile }}
+          RUN_SBOM: ${{ steps.detect.outputs.run_sbom }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source "$RUNNER_TEMP/security-tooling/scanners/versions.env"
+
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o "$RUNNER_TEMP/trivy.tar.gz"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP/bin" trivy
+          rm -f "$RUNNER_TEMP/trivy.tar.gz"
+
+          TRIVY_ARGS=(
+            fs .
+            --scanners vuln,misconfig
+            --ignore-unfixed
+            --list-all-pkgs
+            --skip-dirs "$ALL_EXCLUDES"
+            --format json
+            --output results/trivy.json
+            --exit-code 0
+          )
+          if [ -n "$TRIVY_IGNOREFILE" ] && [ -f "$TRIVY_IGNOREFILE" ]; then
+            TRIVY_ARGS+=(--ignorefile "$TRIVY_IGNOREFILE")
+          fi
+
+          trivy "${TRIVY_ARGS[@]}"
+          trivy convert --format sarif --output results/trivy.sarif results/trivy.json
+
+          if [ "$RUN_SBOM" = "true" ]; then
+            trivy convert --format cyclonedx --output results/sbom.cdx.json results/trivy.json
+          fi
+
+          set +e
+          trivy convert --format table --severity HIGH,CRITICAL --exit-code 1 results/trivy.json
+          GATE_RC=$?
+          set -e
+
+          rm -f results/trivy.json
+          exit "$GATE_RC"
+
+      - name: Run Checkov IaC & GitHub Actions Scan
+        id: checkov
+        if: ${{ !cancelled() && steps.detect.outputs.run_checkov == 'true' }}
+        env:
+          CHECKOV_FRAMEWORKS: ${{ steps.detect.outputs.checkov_frameworks }}
+          ALL_EXCLUDES: ${{ steps.detect.outputs.all_excludes }}
+        run: |
+          set -euo pipefail
+          CHECKOV_PIN=$(grep -E '^checkov==' "$RUNNER_TEMP/security-tooling/scanners/requirements.txt")
+          python -m pip install --upgrade pip "$CHECKOV_PIN"
+
+          if [ -f ".checkov.yaml" ] || [ -f ".checkov.yml" ]; then
+            CFG_FILE=".checkov.yaml"
+            [ -f ".checkov.yml" ] && CFG_FILE=".checkov.yml"
+            checkov --config-file "$CFG_FILE" \
+              --output cli --output sarif \
+              --output-file-path console,results/checkov.sarif
+          else
+            args=(--directory . --compact --quiet --output cli --output sarif --output-file-path console,results/checkov.sarif)
+            IFS=',' read -ra FW_ARR <<< "$CHECKOV_FRAMEWORKS"
+            for fw in "${FW_ARR[@]}"; do
+              [ -n "$fw" ] && args+=(--framework "$fw")
+            done
+            IFS=',' read -ra EXCL_ARR <<< "$ALL_EXCLUDES"
+            for ex in "${EXCL_ARR[@]}"; do
+              [ -n "$ex" ] && args+=(--skip-path "$ex")
+            done
+            checkov "${args[@]}"
+          fi
+
+      - name: Write Security Summary
+        if: always()
+        env:
+          OUTCOME_GITLEAKS_GIT: ${{ steps.gitleaks.outputs.git_outcome || steps.gitleaks.outcome }}
+          OUTCOME_GITLEAKS_DIR: ${{ steps.gitleaks.outputs.dir_outcome || steps.gitleaks.outcome }}
+          OUTCOME_SEMGREP: ${{ steps.semgrep.outcome }}
+          OUTCOME_TRIVY: ${{ steps.trivy.outcome }}
+          OUTCOME_CHECKOV: ${{ steps.checkov.outcome }}
+          SBOM_ARTIFACT_NAME: ${{ inputs.sbom_artifact_name }}
+        run: python3 "$RUNNER_TEMP/security-tooling/scripts/security_summary.py"
+
+      - name: Upload SARIF Compliance Artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-scan-reports
+          path: results/*.sarif
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload CycloneDX SBOM Artifact
+        if: always() && steps.detect.outputs.run_sbom == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.sbom_artifact_name }}
+          path: results/sbom.cdx.json
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: results

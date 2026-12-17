@@ -1,0 +1,44 @@
+name: Install Centralised Security Scanners
+description: Installs SHA-256 verified Gitleaks and/or Trivy binaries from pinned versions.env
+
+inputs:
+  install_gitleaks:
+    description: Install Gitleaks CLI binary
+    required: false
+    default: 'true'
+  install_trivy:
+    description: Install Trivy CLI binary
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Install Verified Scanner Binaries
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INSTALL_GITLEAKS: ${{ inputs.install_gitleaks }}
+        INSTALL_TRIVY: ${{ inputs.install_trivy }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091
+        source "$ACTION_PATH/../../scanners/versions.env"
+
+        BIN_DIR="$RUNNER_TEMP/bin"
+        mkdir -p "$BIN_DIR"
+        echo "$BIN_DIR" >> "$GITHUB_PATH"
+
+        if [ "$INSTALL_GITLEAKS" = "true" ] && [ ! -x "$BIN_DIR/gitleaks" ]; then
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o "$RUNNER_TEMP/gitleaks.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$BIN_DIR" gitleaks
+          rm -f "$RUNNER_TEMP/gitleaks.tar.gz"
+        fi
+
+        if [ "$INSTALL_TRIVY" = "true" ] && [ ! -x "$BIN_DIR/trivy" ]; then
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o "$RUNNER_TEMP/trivy.tar.gz"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$BIN_DIR" trivy
+          rm -f "$RUNNER_TEMP/trivy.tar.gz"
+        fi

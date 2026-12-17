@@ -1,0 +1,24 @@
+title = "Craetive Australia Default Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Ignore build outputs, lockfiles, vendored dependencies, and scanner outputs"
+paths = [
+  '''(^|/)node_modules/''',
+  '''(^|/)dist/''',
+  '''(^|/)dist-ssr/''',
+  '''(^|/)target/''',
+  '''(^|/)\.terraform/''',
+  '''(^|/)\.firebase/''',
+  '''(^|/)\.venv/''',
+  '''(^|/)__pycache__/''',
+  '''(^|/)\.pytest_cache/''',
+  '''(^|/)android/app/src/main/assets/''',
+  '''(^|/)ios/App/App/public/''',
+  '''(^|/)results/''',
+  '''(^|/)package-lock\.json$''',
+  '''(^|/)Cargo\.lock$''',
+  '''(^|/)uv\.lock$'''
+]

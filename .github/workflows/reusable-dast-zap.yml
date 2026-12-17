@@ -1,0 +1,256 @@
+name: Reusable DAST Scan (OWASP ZAP)
+
+on:
+  workflow_call:
+    inputs:
+      target_name:
+        description: Short identifier for the scanned target
+        required: true
+        type: string
+      target_url:
+        description: Full HTTPS URL to scan
+        required: true
+        type: string
+      rules_file:
+        description: Optional relative path to ZAP rules.tsv inside the caller repository
+        required: false
+        type: string
+        default: ''
+      docker_image:
+        description: OWASP ZAP container image to execute
+        required: false
+        type: string
+        default: 'ghcr.io/zaproxy/zaproxy:nightly'
+      cmd_options:
+        description: ZAP CLI options passed to zaproxy/action-full-scan
+        required: false
+        type: string
+        default: '-a -j -d -m 5 -z "-config spider.parseSitemapXml=false -config spider.maxChildren=10 -config spider.maxDepth=3 -config spider.processform=false -config spider.postform=false -config client.spider.maxDepth=3 -config client.spider.maxChildren=10 -config client.spider.maxDuration=5 -config scanner.maxRuleDurationInMins=3 -config scanner.maxScanDurationInMins=30"'
+      commit_report_mode:
+        description: "Git commit-back behavior: none (artifacts only), latest (rolling full-scan_latest.*), or timestamped"
+        required: false
+        type: string
+        default: 'none'
+      report_dir:
+        description: Optional directory path for committed reports (defaults to targets/<target_name>/reports)
+        required: false
+        type: string
+        default: ''
+      artifact_retention_days:
+        description: Retention period in days for uploaded ZAP report artifacts
+        required: false
+        type: number
+        default: 90
+      notify_email_secret_name:
+        description: Optional secret name in inherited secrets containing recipient email (e.g. NOTIFY_EMAIL_KEPCOGLOBAL)
+        required: false
+        type: string
+        default: ''
+      email_subject_prefix:
+        description: Subject prefix for optional email notifications
+        required: false
+        type: string
+        default: 'Vuln scanning'
+      email_from_name:
+        description: Sender display name for optional email notifications
+        required: false
+        type: string
+        default: 'Drew Eff'
+      fail_action:
+        description: Fail the workflow job when ZAP reports alerts
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      SMTP_USERNAME:
+        description: Optional SMTP username for email delivery
+        required: false
+      SMTP_PASSWORD:
+        description: Optional SMTP password/app-password for email delivery
+        required: false
+      SMTP_SERVER:
+        description: Optional SMTP server hostname (defaults to smtp.gmail.com)
+        required: false
+      SMTP_PORT:
+        description: Optional SMTP server port (defaults to 465)
+        required: false
+      NOTIFY_EMAIL:
+        description: Optional recipient email address for zipped scan reports
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  zap-scan:
+    name: "DAST: ${{ inputs.target_name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Caller Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: ${{ inputs.commit_report_mode != 'none' }}
+
+      - name: Generate Timestamp & Resolve Paths
+        id: meta
+        env:
+          TARGET_NAME: ${{ inputs.target_name }}
+          REPORT_DIR_INPUT: ${{ inputs.report_dir }}
+        run: |
+          set -euo pipefail
+          TS=$(date +'%Y-%m-%d_%H-%M-%S')
+          REPORT_DIR="${REPORT_DIR_INPUT:-targets/${TARGET_NAME}/reports}"
+          OUT_DIR="$RUNNER_TEMP/dast-reports/${TARGET_NAME}"
+          mkdir -p "$OUT_DIR"
+          echo "datetime=${TS}" >> "$GITHUB_OUTPUT"
+          echo "report_dir=${REPORT_DIR}" >> "$GITHUB_OUTPUT"
+          echo "out_dir=${OUT_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Run ZAP Full Scan
+        uses: zaproxy/action-full-scan@3c58388149901b9a03b7718852c5ba889646c27c # v0.13.0
+        with:
+          docker_name: ${{ inputs.docker_image }}
+          target: ${{ inputs.target_url }}
+          rules_file_name: ${{ inputs.rules_file }}
+          cmd_options: ${{ inputs.cmd_options }}
+          allow_issue_writing: false
+          fail_action: ${{ inputs.fail_action }}
+          artifact_name: "${{ inputs.target_name }}-zap-raw-${{ steps.meta.outputs.datetime }}"
+
+      - name: Collect Scan Reports & Write Summary
+        if: always()
+        env:
+          TARGET_NAME: ${{ inputs.target_name }}
+          TARGET_URL: ${{ inputs.target_url }}
+          TIMESTAMP: ${{ steps.meta.outputs.datetime }}
+          OUT_DIR: ${{ steps.meta.outputs.out_dir }}
+          REPORT_DIR: ${{ steps.meta.outputs.report_dir }}
+          COMMIT_MODE: ${{ inputs.commit_report_mode }}
+        run: |
+          set -euo pipefail
+          HTML_OUT="${OUT_DIR}/full-scan_${TIMESTAMP}.html"
+          MD_OUT="${OUT_DIR}/full-scan_${TIMESTAMP}.md"
+
+          if [ -f report_html.html ]; then
+            cp report_html.html "$HTML_OUT"
+          fi
+          if [ -f report_md.md ]; then
+            tr -d '\000' < report_md.md > "$MD_OUT"
+          fi
+
+          if [ "$COMMIT_MODE" != "none" ]; then
+            mkdir -p "$REPORT_DIR"
+            if [ "$COMMIT_MODE" = "latest" ]; then
+              [ -f "$HTML_OUT" ] && cp "$HTML_OUT" "${REPORT_DIR}/full-scan_latest.html"
+              [ -f "$MD_OUT" ] && cp "$MD_OUT" "${REPORT_DIR}/full-scan_latest.md"
+            else
+              [ -f "$HTML_OUT" ] && cp "$HTML_OUT" "${REPORT_DIR}/full-scan_${TIMESTAMP}.html"
+              [ -f "$MD_OUT" ] && cp "$MD_OUT" "${REPORT_DIR}/full-scan_${TIMESTAMP}.md"
+            fi
+          fi
+
+          {
+            echo "## DAST Scan Summary — \`${TARGET_NAME}\`"
+            echo ""
+            echo "- **Target URL:** ${TARGET_URL}"
+            echo "- **Timestamp (UTC):** \`${TIMESTAMP}\`"
+            echo "- **Commit Mode:** \`${COMMIT_MODE}\`"
+            if [ -f "$MD_OUT" ]; then
+              echo ""
+              echo "<details><summary>Markdown Report Excerpt</summary>"
+              echo ""
+              head -n 80 "$MD_OUT"
+              echo ""
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload DAST Report Artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: "${{ inputs.target_name }}-full-scan-${{ steps.meta.outputs.datetime }}"
+          path: ${{ steps.meta.outputs.out_dir }}
+          retention-days: ${{ inputs.artifact_retention_days }}
+          if-no-files-found: warn
+
+      - name: Commit and Push Report
+        if: always() && inputs.commit_report_mode != 'none'
+        env:
+          TARGET_NAME: ${{ inputs.target_name }}
+          REPORT_DIR: ${{ steps.meta.outputs.report_dir }}
+        run: |
+          set -euo pipefail
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add "$REPORT_DIR"
+          if git diff --staged --quiet; then
+            echo "No reports changed."
+            exit 0
+          fi
+          git commit -m "Add ZAP scan report for ${TARGET_NAME}"
+          for attempt in 1 2 3 4 5; do
+            git pull --rebase
+            if git push; then
+              exit 0
+            fi
+            echo "Push conflict on attempt ${attempt}; retrying..."
+            sleep 3
+          done
+          echo "::error::Failed to push ZAP report after 5 attempts."
+          exit 1
+
+      - name: Package Report for Email
+        id: package-report
+        if: always()
+        env:
+          TARGET_NAME: ${{ inputs.target_name }}
+          TIMESTAMP: ${{ steps.meta.outputs.datetime }}
+          OUT_DIR: ${{ steps.meta.outputs.out_dir }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL || (inputs.notify_email_secret_name != '' && secrets[inputs.notify_email_secret_name] || '') }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SMTP_USERNAME" ] || [ -z "$SMTP_PASSWORD" ] || [ -z "$NOTIFY_EMAIL" ]; then
+            echo "send_email=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ZIP_PATH="${OUT_DIR}/${TARGET_NAME}-full-scan_${TIMESTAMP}.zip"
+          files=()
+          [ -f "${OUT_DIR}/full-scan_${TIMESTAMP}.html" ] && files+=("${OUT_DIR}/full-scan_${TIMESTAMP}.html")
+          [ -f "${OUT_DIR}/full-scan_${TIMESTAMP}.md" ] && files+=("${OUT_DIR}/full-scan_${TIMESTAMP}.md")
+          if [ ${#files[@]} -gt 0 ]; then
+            zip -j "$ZIP_PATH" "${files[@]}"
+            echo "zip_path=${ZIP_PATH}" >> "$GITHUB_OUTPUT"
+            echo "notify_email=${NOTIFY_EMAIL}" >> "$GITHUB_OUTPUT"
+            echo "send_email=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No report files found to zip for ${TARGET_NAME}."
+            echo "send_email=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Email Scan Report
+        if: always() && steps.package-report.outputs.send_email == 'true'
+        uses: dawidd6/action-send-mail@27bf7a883db6de205849f760badd38a1a3ce0dd0 # v24
+        with:
+          server_address: ${{ secrets.SMTP_SERVER || 'smtp.gmail.com' }}
+          server_port: ${{ secrets.SMTP_PORT || '465' }}
+          secure: true
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "${{ inputs.email_subject_prefix }} - ${{ inputs.target_name }} (${{ steps.meta.outputs.datetime }})"
+          to: ${{ steps.package-report.outputs.notify_email }}
+          from: "${{ inputs.email_from_name }} <${{ secrets.SMTP_USERNAME }}>"
+          body: |
+            Hi,
+
+            Attached is the latest automated vulnerability scan report (.html and .md) for ${{ inputs.target_url }}, generated on ${{ steps.meta.outputs.datetime }} UTC.
+
+            Regards,
+
+            Andrew Finlayson
+          attachments: ${{ steps.package-report.outputs.zip_path }}

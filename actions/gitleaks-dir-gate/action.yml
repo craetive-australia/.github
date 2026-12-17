@@ -1,0 +1,62 @@
+name: Gitleaks Directory Gate
+description: Scans a target directory (e.g., dist/) with pinned Gitleaks, emits SARIF, and blocks on leaks
+
+inputs:
+  target_dir:
+    description: Directory path to scan
+    required: false
+    default: 'dist'
+  config_path:
+    description: Optional Gitleaks config file path (defaults to repo .gitleaks.toml or org default)
+    required: false
+    default: ''
+  sarif_path:
+    description: Path to write SARIF output report
+    required: false
+    default: 'results/gitleaks-dir-gate.sarif'
+  max_archive_depth:
+    description: Maximum archive traversal depth for Gitleaks dir scan
+    required: false
+    default: '2'
+
+runs:
+  using: composite
+  steps:
+    - name: Install Gitleaks and Scan Target Directory
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        TARGET_DIR: ${{ inputs.target_dir }}
+        CONFIG_PATH: ${{ inputs.config_path }}
+        SARIF_PATH: ${{ inputs.sarif_path }}
+        MAX_ARCHIVE_DEPTH: ${{ inputs.max_archive_depth }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091
+        source "$ACTION_PATH/../../scanners/versions.env"
+
+        BIN_DIR="$RUNNER_TEMP/bin"
+        mkdir -p "$BIN_DIR"
+        if [ ! -x "$BIN_DIR/gitleaks" ]; then
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o "$RUNNER_TEMP/gitleaks.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$BIN_DIR" gitleaks
+          rm -f "$RUNNER_TEMP/gitleaks.tar.gz"
+        fi
+
+        if [ -n "$CONFIG_PATH" ]; then
+          CFG="$CONFIG_PATH"
+        elif [ -f ".gitleaks.toml" ]; then
+          CFG=".gitleaks.toml"
+        else
+          CFG="$ACTION_PATH/../../config/gitleaks-default.toml"
+        fi
+
+        mkdir -p "$(dirname "$SARIF_PATH")"
+        "$BIN_DIR/gitleaks" dir "$TARGET_DIR" \
+          --config "$CFG" \
+          --redact \
+          --max-archive-depth "$MAX_ARCHIVE_DEPTH" \
+          --report-format sarif \
+          --report-path "$SARIF_PATH" \
+          --exit-code 1

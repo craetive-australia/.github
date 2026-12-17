@@ -1,0 +1,195 @@
+name: Trivy Container Image Gate
+description: Scans a local Docker image with Trivy, emits SARIF + CycloneDX SBOM + optional crypto CBOM, and gates on severity
+
+inputs:
+  image:
+    description: Container image reference to scan (must be available to local Docker daemon or registry)
+    required: true
+  severity:
+    description: Comma-separated severities that fail the build
+    required: false
+    default: 'HIGH,CRITICAL'
+  ignorefile:
+    description: Path to .trivyignore file if present
+    required: false
+    default: '.trivyignore'
+  output_dir:
+    description: Directory where image SARIF and CycloneDX SBOM artifacts are written
+    required: false
+    default: 'results/image'
+  artifact_name:
+    description: GitHub Actions artifact name for container reports and SBOMs
+    required: false
+    default: 'container-security-reports'
+  enable_crypto_cbom:
+    description: Run non-blocking Trivy crypto asset inventory and emit CycloneDX CBOM
+    required: false
+    default: 'true'
+  upload_sarif:
+    description: Upload SARIF report to GitHub Code Scanning (best-effort)
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Run Trivy Image Scan, SBOM Conversion & Crypto Check
+      id: scan
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        IMAGE: ${{ inputs.image }}
+        SEVERITY: ${{ inputs.severity }}
+        IGNOREFILE: ${{ inputs.ignorefile }}
+        OUT: ${{ inputs.output_dir }}
+        ENABLE_CRYPTO_CBOM: ${{ inputs.enable_crypto_cbom }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091
+        source "$ACTION_PATH/../../scanners/versions.env"
+
+        BIN_DIR="$RUNNER_TEMP/bin"
+        mkdir -p "$BIN_DIR" "$OUT"
+        if [ ! -x "$BIN_DIR/trivy" ]; then
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o "$RUNNER_TEMP/trivy.tar.gz"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$BIN_DIR" trivy
+          rm -f "$RUNNER_TEMP/trivy.tar.gz"
+        fi
+
+        IGNORE_ARGS=()
+        if [ -n "$IGNOREFILE" ] && [ -f "$IGNOREFILE" ]; then
+          IGNORE_ARGS+=(--ignorefile "$IGNOREFILE")
+        fi
+
+        "$BIN_DIR/trivy" image "$IMAGE" \
+          --scanners vuln,misconfig \
+          --ignore-unfixed \
+          --list-all-pkgs \
+          "${IGNORE_ARGS[@]}" \
+          --format json \
+          --output "$OUT/trivy-image.json" \
+          --exit-code 0
+
+        "$BIN_DIR/trivy" convert --format sarif --output "$OUT/trivy-image.sarif" "$OUT/trivy-image.json"
+        "$BIN_DIR/trivy" convert --format cyclonedx --output "$OUT/image-sbom.cdx.json" "$OUT/trivy-image.json"
+
+        set +e
+        "$BIN_DIR/trivy" convert --format table --severity "$SEVERITY" --exit-code 1 "$OUT/trivy-image.json"
+        GATE_EXIT=$?
+        set -e
+
+        rm -f "$OUT/trivy-image.json"
+        echo "gate_exit=$GATE_EXIT" >> "$GITHUB_OUTPUT"
+
+        if [ "$ENABLE_CRYPTO_CBOM" = "true" ]; then
+          set +e
+          "$BIN_DIR/trivy" image "$IMAGE" \
+            --scanners crypto \
+            --format json \
+            --output "$OUT/trivy-crypto.json" \
+            --exit-code 0
+          CRYPTO_RC=$?
+          set -e
+          if [ "$CRYPTO_RC" -eq 0 ] && [ -f "$OUT/trivy-crypto.json" ]; then
+            "$BIN_DIR/trivy" convert --format cyclonedx --output "$OUT/image-cbom.cdx.json" "$OUT/trivy-crypto.json" || true
+            echo "### Container Cryptographic Asset Scan (Informational)"
+            "$BIN_DIR/trivy" convert --format table "$OUT/trivy-crypto.json" || true
+            rm -f "$OUT/trivy-crypto.json"
+          fi
+        fi
+
+    - name: Write Container Security Summary
+      if: always()
+      shell: bash
+      env:
+        OUT: ${{ inputs.output_dir }}
+        GATE_EXIT: ${{ steps.scan.outputs.gate_exit }}
+        IMAGE: ${{ inputs.image }}
+        SEVERITY: ${{ inputs.severity }}
+        ARTIFACT_NAME: ${{ inputs.artifact_name }}
+      run: |
+        python3 - <<'EOF'
+        import json, os, pathlib
+
+        out_dir = pathlib.Path(os.environ["OUT"])
+        gate_exit = os.environ.get("GATE_EXIT", "1")
+        image = os.environ.get("IMAGE", "")
+        severity = os.environ.get("SEVERITY", "HIGH,CRITICAL")
+        artifact = os.environ.get("ARTIFACT_NAME", "container-security-reports")
+
+        errors = 0
+        warnings = 0
+        sarif = out_dir / "trivy-image.sarif"
+        if sarif.exists():
+            try:
+                data = json.loads(sarif.read_text(encoding="utf-8"))
+                for run in data.get("runs", []):
+                    for res in run.get("results", []):
+                        lvl = str(res.get("level", "warning")).lower()
+                        if lvl == "error":
+                            errors += 1
+                        else:
+                            warnings += 1
+            except Exception:
+                pass
+
+        sbom_comps = 0
+        sbom = out_dir / "image-sbom.cdx.json"
+        if sbom.exists():
+            try:
+                sbom_comps = len(json.loads(sbom.read_text(encoding="utf-8")).get("components", []))
+            except Exception:
+                pass
+
+        cbom_assets = 0
+        cbom = out_dir / "image-cbom.cdx.json"
+        if cbom.exists():
+            try:
+                cbom_assets = len(json.loads(cbom.read_text(encoding="utf-8")).get("components", []))
+            except Exception:
+                pass
+
+        badge = "✅ PASS" if gate_exit == "0" else "❌ FAIL"
+        lines = [
+            "## Container Image Security Gate",
+            "",
+            f"- **Image:** `{image}`",
+            f"- **Gate (`{severity}`):** {badge}",
+            f"- **SARIF Findings:** `{errors}` error / `{warnings}` warning-note",
+            f"- **SBOM (CycloneDX):** `{sbom_comps}` components (`{artifact}`)",
+        ]
+        if cbom.exists():
+            lines.append(f"- **Crypto CBOM (Informational):** `{cbom_assets}` cryptographic assets (`{artifact}`)")
+
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        EOF
+
+    - name: Upload Container Security & SBOM Artifacts
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact_name }}
+        path: ${{ inputs.output_dir }}
+        retention-days: 90
+        if-no-files-found: warn
+
+    - name: Upload Container SARIF to GitHub Code Scanning
+      if: always() && inputs.upload_sarif == 'true'
+      continue-on-error: true
+      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      with:
+        sarif_file: ${{ inputs.output_dir }}/trivy-image.sarif
+        category: container-image
+
+    - name: Enforce Trivy Image Vulnerability Gate
+      if: ${{ !cancelled() && steps.scan.outputs.gate_exit != '0' }}
+      shell: bash
+      env:
+        GATE_EXIT: ${{ steps.scan.outputs.gate_exit }}
+      run: |
+        echo "::error::Trivy container image gate failed with exit code ${GATE_EXIT}."
+        exit "${GATE_EXIT:-1}"

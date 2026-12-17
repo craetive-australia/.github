@@ -1,0 +1,66 @@
+name: Update Pinned Scanner Binaries
+
+on:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  update-scanners:
+    name: Check Gitleaks & Trivy Releases
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve Latest Releases and Verified Checksums
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          NEW_GL_TAG=$(gh api repos/gitleaks/gitleaks/releases/latest --jq '.tag_name')
+          NEW_GL_VER="${NEW_GL_TAG#v}"
+          NEW_GL_SHA=$(curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/${NEW_GL_TAG}/gitleaks_${NEW_GL_VER}_checksums.txt" \
+            | awk -v file="gitleaks_${NEW_GL_VER}_linux_x64.tar.gz" '$2 == file { print $1; exit }')
+          if [[ ! "$NEW_GL_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to verify Gitleaks checksum for ${NEW_GL_TAG}"
+            exit 1
+          fi
+
+          NEW_TV_TAG=$(gh api repos/aquasecurity/trivy/releases/latest --jq '.tag_name')
+          NEW_TV_VER="${NEW_TV_TAG#v}"
+          NEW_TV_SHA=$(curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/${NEW_TV_TAG}/trivy_${NEW_TV_VER}_checksums.txt" \
+            | awk -v file="trivy_${NEW_TV_VER}_Linux-64bit.tar.gz" '$2 == file { print $1; exit }')
+          if [[ ! "$NEW_TV_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to verify Trivy checksum for ${NEW_TV_TAG}"
+            exit 1
+          fi
+
+          printf 'GITLEAKS_VERSION=%s\nGITLEAKS_SHA256=%s\nTRIVY_VERSION=%s\nTRIVY_SHA256=%s\n' \
+            "$NEW_GL_VER" "$NEW_GL_SHA" "$NEW_TV_VER" "$NEW_TV_SHA" > scanners/versions.env
+
+          echo "gitleaks_version=${NEW_GL_VER}" >> "$GITHUB_OUTPUT"
+          echo "trivy_version=${NEW_TV_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Create Pull Request if Versions Changed
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          branch: chore/update-scanner-binaries
+          delete-branch: true
+          commit-message: "chore(scanners): update pinned Gitleaks (${{ steps.resolve.outputs.gitleaks_version }}) and Trivy (${{ steps.resolve.outputs.trivy_version }})"
+          title: "chore(scanners): update Gitleaks (${{ steps.resolve.outputs.gitleaks_version }}) / Trivy (${{ steps.resolve.outputs.trivy_version }})"
+          body: |
+            Automated weekly update of SHA-256 verified binary scanner versions in `scanners/versions.env`.
+
+            - **Gitleaks:** `v${{ steps.resolve.outputs.gitleaks_version }}`
+            - **Trivy:** `v${{ steps.resolve.outputs.trivy_version }}`
+
+            After merging, tag a new `v1.x.y` release so `sync-major-tag.yml` advances the floating `v1` tag across consumer repositories.
