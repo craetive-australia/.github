@@ -43,6 +43,8 @@ def main() -> None:
         ("Semgrep OSS (SAST)", "results/semgrep.sarif", os.environ.get("OUTCOME_SEMGREP", "unknown")),
         ("Trivy (IaC & SCA)", "results/trivy.sarif", os.environ.get("OUTCOME_TRIVY", "unknown")),
         ("Checkov (IaC & GHA)", "results/checkov.sarif", os.environ.get("OUTCOME_CHECKOV", "unknown")),
+        ("Runtime & Base-Image Audit", "results/runtime-audit.sarif", os.environ.get("OUTCOME_RUNTIME_AUDIT", "skipped")),
+        ("Container Image (Trivy)", "results/image/trivy-image.sarif", os.environ.get("OUTCOME_CONTAINER_SCAN", "skipped")),
     ]
 
     lines = [
@@ -56,6 +58,29 @@ def main() -> None:
         errors, warnings = count_sarif(path)
         badge = format_badge(outcome)
         lines.append(f"| {name} | {badge} | {errors} | {warnings} |")
+
+    runtime_json = pathlib.Path("results/runtime-audit.json")
+    if runtime_json.exists():
+        try:
+            rt = json.loads(runtime_json.read_text(encoding="utf-8"))
+            runtimes = rt.get("runtimes", [])
+            feeds = rt.get("feeds", {})
+            degraded = [k for k, v in feeds.items() if v == "degraded"]
+            lines.extend(["", "### Runtime & Base-Image Inventory", ""])
+            if runtimes:
+                lines.append("| Product | Version | Source | Location |")
+                lines.append("| :--- | :--- | :--- | :--- |")
+                for item in runtimes:
+                    loc = f"`{item.get('path', '')}:{item.get('line', 1)}`"
+                    lines.append(
+                        f"| `{item.get('product', '')}` | `{item.get('version', '')}` | `{item.get('source', '')}` | {loc} |"
+                    )
+            else:
+                lines.append("- No pinned language runtimes or official base images discovered.")
+            if degraded:
+                lines.append(f"- **Degraded advisory feeds (fail-open):** `{', '.join(degraded)}`")
+        except Exception:
+            pass
 
     sbom_path = pathlib.Path("results/sbom.cdx.json")
     if sbom_path.exists():
