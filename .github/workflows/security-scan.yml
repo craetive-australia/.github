@@ -455,11 +455,11 @@ jobs:
         if: ${{ !cancelled() && steps.detect.outputs.run_container_scan == 'true' }}
         env:
           DOCKERFILE_PATH: ${{ inputs.dockerfile_path }}
-          DOCKER_CONTEXT: ${{ inputs.docker_context }}
+          BUILD_CONTEXT: ${{ inputs.docker_context }}
           IMAGE_TAG: local-security-scan:${{ github.sha }}
         run: |
           set -euo pipefail
-          docker build -f "$DOCKERFILE_PATH" -t "$IMAGE_TAG" "$DOCKER_CONTEXT"
+          docker build -f "$DOCKERFILE_PATH" -t "$IMAGE_TAG" "$BUILD_CONTEXT"
 
       - name: Scan Container Image (Trivy Gate, SBOM & Crypto CBOM)
         id: container_scan
