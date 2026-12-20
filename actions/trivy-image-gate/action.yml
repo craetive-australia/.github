@@ -177,8 +177,28 @@ runs:
         retention-days: 90
         if-no-files-found: warn
 
+    - name: Resolve Code Scanning Upload Setting
+      id: cs_upload
+      if: always()
+      shell: bash
+      env:
+        UPLOAD_SARIF: ${{ inputs.upload_sarif }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        ENABLED=false
+        if [ "$UPLOAD_SARIF" = "true" ]; then
+          ENABLED=true
+        elif [ "$UPLOAD_SARIF" = "auto" ]; then
+          IS_PRIVATE=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.private' 2>/dev/null || echo "true")
+          if [ "$IS_PRIVATE" = "false" ]; then
+            ENABLED=true
+          fi
+        fi
+        echo "enabled=${ENABLED}" >> "$GITHUB_OUTPUT"
+
     - name: Upload Container SARIF to GitHub Code Scanning
-      if: always() && (inputs.upload_sarif == 'true' || (inputs.upload_sarif == 'auto' && github.event.repository.private == false))
+      if: always() && steps.cs_upload.outputs.enabled == 'true' && hashFiles(format('{0}/trivy-image.sarif', inputs.output_dir)) != ''
       continue-on-error: true
       uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       with:

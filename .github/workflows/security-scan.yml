@@ -53,6 +53,31 @@ on:
         required: false
         type: string
         default: 'v1'
+      enable_runtime_audit:
+        description: "Run runtime & base-image advisory/EOL audit (scripts/runtime_audit.py): true or false"
+        required: false
+        type: string
+        default: 'true'
+      scan_container_image:
+        description: "Build Dockerfile and run trivy-image-gate: auto (Dockerfile present and event != workflow_call), true, or false"
+        required: false
+        type: string
+        default: 'auto'
+      dockerfile_path:
+        description: Path to Dockerfile for automated container image scanning
+        required: false
+        type: string
+        default: 'Dockerfile'
+      docker_context:
+        description: Docker build context directory for automated container image scanning
+        required: false
+        type: string
+        default: '.'
+      enable_crypto_cbom:
+        description: Run non-blocking Trivy crypto asset CBOM scan during automated container image scanning
+        required: false
+        type: string
+        default: 'true'
 
 permissions:
   contents: read
@@ -101,6 +126,9 @@ jobs:
           INPUT_TRIVY_IGNOREFILE: ${{ inputs.trivy_ignorefile }}
           INPUT_GENERATE_SBOM: ${{ inputs.generate_sbom }}
           INPUT_UPLOAD_CODE_SCANNING: ${{ inputs.upload_code_scanning }}
+          INPUT_ENABLE_RUNTIME_AUDIT: ${{ inputs.enable_runtime_audit }}
+          INPUT_SCAN_CONTAINER_IMAGE: ${{ inputs.scan_container_image }}
+          INPUT_DOCKERFILE_PATH: ${{ inputs.dockerfile_path }}
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
@@ -231,6 +259,19 @@ jobs:
             fi
           fi
 
+          # 7. Runtime audit and container image scan decisions
+          RUN_RUNTIME_AUDIT=true
+          if [ "$INPUT_ENABLE_RUNTIME_AUDIT" = "false" ]; then
+            RUN_RUNTIME_AUDIT=false
+          fi
+
+          RUN_CONTAINER_SCAN=false
+          if [ "$INPUT_SCAN_CONTAINER_IMAGE" = "true" ] && [ -f "$INPUT_DOCKERFILE_PATH" ]; then
+            RUN_CONTAINER_SCAN=true
+          elif [ "$INPUT_SCAN_CONTAINER_IMAGE" = "auto" ] && [ -f "$INPUT_DOCKERFILE_PATH" ] && [ "$EVENT_NAME" != "workflow_call" ]; then
+            RUN_CONTAINER_SCAN=true
+          fi
+
           echo "semgrep_configs=${SEMGREP_CONFIGS}" >> "$GITHUB_OUTPUT"
           echo "all_excludes=${ALL_EXCLUDES}" >> "$GITHUB_OUTPUT"
           echo "run_checkov=${RUN_CHECKOV}" >> "$GITHUB_OUTPUT"
@@ -239,6 +280,8 @@ jobs:
           echo "trivy_ignorefile=${TRIVY_IGN}" >> "$GITHUB_OUTPUT"
           echo "run_sbom=${RUN_SBOM}" >> "$GITHUB_OUTPUT"
           echo "upload_code_scanning=${UPLOAD_CS}" >> "$GITHUB_OUTPUT"
+          echo "run_runtime_audit=${RUN_RUNTIME_AUDIT}" >> "$GITHUB_OUTPUT"
+          echo "run_container_scan=${RUN_CONTAINER_SCAN}" >> "$GITHUB_OUTPUT"
 
           echo "Detected Semgrep configs: ${SEMGREP_CONFIGS}"
           echo "Excludes: ${ALL_EXCLUDES}"
@@ -247,6 +290,8 @@ jobs:
           echo "Trivy ignorefile: ${TRIVY_IGN:-<none>}"
           echo "Generate SBOM: ${RUN_SBOM}"
           echo "Upload Code Scanning SARIF: ${UPLOAD_CS}"
+          echo "Run Runtime Audit: ${RUN_RUNTIME_AUDIT}"
+          echo "Run Container Image Scan: ${RUN_CONTAINER_SCAN} (event=${EVENT_NAME}, dockerfile=${INPUT_DOCKERFILE_PATH})"
 
       - name: Run Gitleaks Secret Scan (Git History & Working Tree)
         id: gitleaks
@@ -393,6 +438,42 @@ jobs:
             checkov "${args[@]}"
           fi
 
+      - name: Run Runtime & Base-Image Security Audit
+        id: runtime_audit
+        if: ${{ !cancelled() && steps.detect.outputs.run_runtime_audit == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/security-tooling/scripts/runtime_audit.py" \
+            --repo-root . \
+            --output-sarif results/runtime-audit.sarif \
+            --output-json results/runtime-audit.json
+
+      - name: Build Container Image for Security Scan
+        id: container_build
+        if: ${{ !cancelled() && steps.detect.outputs.run_container_scan == 'true' }}
+        env:
+          DOCKERFILE_PATH: ${{ inputs.dockerfile_path }}
+          DOCKER_CONTEXT: ${{ inputs.docker_context }}
+          IMAGE_TAG: local-security-scan:${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build -f "$DOCKERFILE_PATH" -t "$IMAGE_TAG" "$DOCKER_CONTEXT"
+
+      - name: Scan Container Image (Trivy Gate, SBOM & Crypto CBOM)
+        id: container_scan
+        if: ${{ !cancelled() && steps.detect.outputs.run_container_scan == 'true' && steps.container_build.outcome == 'success' }}
+        uses: craetive-australia/.github/actions/trivy-image-gate@v1
+        with:
+          image: local-security-scan:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignorefile: ${{ steps.detect.outputs.trivy_ignorefile || '.trivyignore' }}
+          output_dir: results/image
+          artifact_name: container-security-reports
+          enable_crypto_cbom: ${{ inputs.enable_crypto_cbom }}
+          upload_sarif: ${{ steps.detect.outputs.upload_code_scanning }}
+
       - name: Write Security Summary
         if: always()
         env:
@@ -401,6 +482,8 @@ jobs:
           OUTCOME_SEMGREP: ${{ steps.semgrep.outcome }}
           OUTCOME_TRIVY: ${{ steps.trivy.outcome }}
           OUTCOME_CHECKOV: ${{ steps.checkov.outcome }}
+          OUTCOME_RUNTIME_AUDIT: ${{ steps.runtime_audit.outcome }}
+          OUTCOME_CONTAINER_SCAN: ${{ steps.container_scan.outcome }}
           SBOM_ARTIFACT_NAME: ${{ inputs.sbom_artifact_name }}
         run: python3 "$RUNNER_TEMP/security-tooling/scripts/security_summary.py"
 
@@ -461,3 +544,11 @@ jobs:
         with:
           sarif_file: results/checkov.sarif
           category: checkov
+
+      - name: Upload Runtime Audit SARIF to GitHub Code Scanning
+        if: always() && steps.detect.outputs.upload_code_scanning == 'true' && hashFiles('results/runtime-audit.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: results/runtime-audit.sarif
+          category: runtime-audit

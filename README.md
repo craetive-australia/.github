@@ -4,9 +4,9 @@ This repository is the single source of truth for security scanning workflows, c
 
 ## Reusable Workflows
 
-### 1. `security-scan.yml` — SAST, IaC, SCA, Secrets & SBOM
+### 1. `security-scan.yml` — SAST, IaC, SCA, Secrets, Runtime Audit, Container Scan & SBOM
 
-Single-pass Gitleaks (`git` + `dir` with SARIF and archive scanning), Semgrep OSS (stack auto-detected), Trivy (`fs` -> SARIF + CycloneDX SBOM + `HIGH,CRITICAL` gate via `trivy convert`), and Checkov (auto-enabled on Terraform/Dockerfile repositories).
+Single-pass Gitleaks (`git` + `dir` with SARIF and archive scanning), Semgrep OSS (stack auto-detected), Trivy (`fs` -> SARIF + CycloneDX SBOM + `HIGH,CRITICAL` gate via `trivy convert`), Checkov (auto-enabled on Terraform/Dockerfile repositories), deterministic runtime & base-image advisory/EOL audit (`scripts/runtime_audit.py` against OSV, GitHub Advisories, `nodejs.org/dist/index.json`, and `endoflife.date`), and automatic `Dockerfile` container image scanning (`trivy-image-gate@v1`, skipping `workflow_call` so deploy workflows never double-build).
 
 ```yaml
 name: Security Scan (SAST, IaC, SCA & Secrets)
@@ -41,6 +41,11 @@ jobs:
 - `generate_sbom`: `auto` (default: `main`/`live`/tags/schedule/dispatch), `true`, or `false`.
 - `sbom_artifact_name`: Artifact name for CycloneDX JSON SBOM (default `sbom-cyclonedx`).
 - `upload_code_scanning`: `auto` (default: uploads SARIF to Code Scanning on public repos, skips GHAS 403 on private GitHub Free repos while always keeping 30-day Actions SARIF artifacts), `true`, or `false`.
+- `enable_runtime_audit`: `true` (default) or `false`. Gates on High/Critical Node.js CVEs and unpatched `security: true` Node releases; emits non-blocking warnings for EOL cycles, permissive `engines.node` ranges, and unpinned `Dockerfile` digests. Fails open with a warning if upstream feeds are unreachable.
+- `scan_container_image`: `auto` (default: builds & scans `dockerfile_path` via `trivy-image-gate@v1` when `Dockerfile` exists and `github.event_name != 'workflow_call'`), `true`, or `false`.
+- `dockerfile_path`: Path to Dockerfile for automated container scanning (default `Dockerfile`).
+- `docker_context`: Build context directory for automated container scanning (default `.`).
+- `enable_crypto_cbom`: Run non-blocking Trivy crypto asset CBOM inventory during automated container scanning (default `true`).
 
 ### 2. `reusable-dast-zap.yml` — OWASP ZAP Full Scan
 
