@@ -425,7 +425,7 @@ jobs:
       - name: Upload Gitleaks Git SARIF to GitHub Code Scanning
         if: always() && steps.detect.outputs.upload_code_scanning == 'true' && hashFiles('results/gitleaks-git.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: results/gitleaks-git.sarif
           category: gitleaks-git
@@ -433,7 +433,7 @@ jobs:
       - name: Upload Gitleaks Dir SARIF to GitHub Code Scanning
         if: always() && steps.detect.outputs.upload_code_scanning == 'true' && hashFiles('results/gitleaks-dir.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: results/gitleaks-dir.sarif
           category: gitleaks-dir
@@ -441,7 +441,7 @@ jobs:
       - name: Upload Semgrep SARIF to GitHub Code Scanning
         if: always() && steps.detect.outputs.upload_code_scanning == 'true' && hashFiles('results/semgrep.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: results/semgrep.sarif
           category: semgrep
@@ -449,7 +449,7 @@ jobs:
       - name: Upload Trivy SARIF to GitHub Code Scanning
         if: always() && steps.detect.outputs.upload_code_scanning == 'true' && hashFiles('results/trivy.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: results/trivy.sarif
           category: trivy
@@ -457,7 +457,7 @@ jobs:
       - name: Upload Checkov SARIF to GitHub Code Scanning
         if: always() && steps.detect.outputs.upload_code_scanning == 'true' && hashFiles('results/checkov.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: results/checkov.sarif
           category: checkov
