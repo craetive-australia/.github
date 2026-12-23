@@ -272,6 +272,10 @@ jobs:
             RUN_CONTAINER_SCAN=true
           fi
 
+          VERSIONS_HASH=$(sha256sum "$RUNNER_TEMP/security-tooling/scanners/versions.env" | awk '{print $1}')
+          REQS_HASH=$(sha256sum "$RUNNER_TEMP/security-tooling/scanners/requirements.txt" | awk '{print $1}')
+          CACHE_DATE=$(date -u +%Y-%m-%d)
+
           echo "semgrep_configs=${SEMGREP_CONFIGS}" >> "$GITHUB_OUTPUT"
           echo "all_excludes=${ALL_EXCLUDES}" >> "$GITHUB_OUTPUT"
           echo "run_checkov=${RUN_CHECKOV}" >> "$GITHUB_OUTPUT"
@@ -282,6 +286,9 @@ jobs:
           echo "upload_code_scanning=${UPLOAD_CS}" >> "$GITHUB_OUTPUT"
           echo "run_runtime_audit=${RUN_RUNTIME_AUDIT}" >> "$GITHUB_OUTPUT"
           echo "run_container_scan=${RUN_CONTAINER_SCAN}" >> "$GITHUB_OUTPUT"
+          echo "versions_hash=${VERSIONS_HASH}" >> "$GITHUB_OUTPUT"
+          echo "reqs_hash=${REQS_HASH}" >> "$GITHUB_OUTPUT"
+          echo "cache_date=${CACHE_DATE}" >> "$GITHUB_OUTPUT"
 
           echo "Detected Semgrep configs: ${SEMGREP_CONFIGS}"
           echo "Excludes: ${ALL_EXCLUDES}"
@@ -293,6 +300,28 @@ jobs:
           echo "Run Runtime Audit: ${RUN_RUNTIME_AUDIT}"
           echo "Run Container Image Scan: ${RUN_CONTAINER_SCAN} (event=${EVENT_NAME}, dockerfile=${INPUT_DOCKERFILE_PATH})"
 
+      - name: Restore Cached Scanner Binaries (Gitleaks & Trivy)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/security-scanners/bin
+          key: security-bins-${{ runner.os }}-${{ steps.detect.outputs.versions_hash }}
+
+      - name: Restore Cached Trivy Vulnerability Database
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ runner.os }}-${{ steps.detect.outputs.cache_date }}
+          restore-keys: |
+            trivy-db-${{ runner.os }}-
+
+      - name: Restore Cached Python Scanner Venvs (Semgrep & Checkov)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/security-venvs
+          key: security-venvs-${{ runner.os }}-${{ steps.detect.outputs.reqs_hash }}-checkov-${{ steps.detect.outputs.run_checkov }}
+          restore-keys: |
+            security-venvs-${{ runner.os }}-${{ steps.detect.outputs.reqs_hash }}-
+
       - name: Run Gitleaks Secret Scan (Git History & Working Tree)
         id: gitleaks
         env:
@@ -303,10 +332,15 @@ jobs:
           # shellcheck disable=SC1091
           source "$RUNNER_TEMP/security-tooling/scanners/versions.env"
 
-          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o "$RUNNER_TEMP/gitleaks.tar.gz"
-          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/bin" gitleaks
-          rm -f "$RUNNER_TEMP/gitleaks.tar.gz"
+          CACHE_BIN="$HOME/.cache/security-scanners/bin"
+          mkdir -p "$CACHE_BIN"
+          if [ ! -x "$CACHE_BIN/gitleaks" ]; then
+            curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o "$RUNNER_TEMP/gitleaks.tar.gz"
+            echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$CACHE_BIN" gitleaks
+            rm -f "$RUNNER_TEMP/gitleaks.tar.gz"
+          fi
+          cp "$CACHE_BIN/gitleaks" "$RUNNER_TEMP/bin/gitleaks"
 
           set +e
           gitleaks git . --config "$GITLEAKS_CONFIG" --redact \
@@ -344,7 +378,14 @@ jobs:
         run: |
           set -euo pipefail
           SEMGREP_PIN=$(grep -E '^semgrep==' "$RUNNER_TEMP/security-tooling/scanners/requirements.txt")
-          python -m pip install --upgrade pip "$SEMGREP_PIN"
+          SEMGREP_VER="${SEMGREP_PIN#semgrep==}"
+          SEMGREP_VENV="$HOME/.cache/security-venvs/semgrep"
+          if [ ! -x "$SEMGREP_VENV/bin/semgrep" ] || [ "$(cat "$SEMGREP_VENV/.installed_version" 2>/dev/null || true)" != "$SEMGREP_VER" ]; then
+            rm -rf "$SEMGREP_VENV"
+            python3 -m venv "$SEMGREP_VENV"
+            "$SEMGREP_VENV/bin/pip" install --no-cache-dir "$SEMGREP_PIN"
+            printf '%s' "$SEMGREP_VER" > "$SEMGREP_VENV/.installed_version"
+          fi
 
           args=()
           for cfg in $SEMGREP_CONFIGS; do
@@ -355,7 +396,7 @@ jobs:
             [ -n "$ex" ] && args+=(--exclude "$ex")
           done
 
-          semgrep scan "${args[@]}" \
+          "$SEMGREP_VENV/bin/semgrep" scan "${args[@]}" \
             --metrics=off \
             --disable-version-check \
             --sarif-output=results/semgrep.sarif \
@@ -374,10 +415,15 @@ jobs:
           # shellcheck disable=SC1091
           source "$RUNNER_TEMP/security-tooling/scanners/versions.env"
 
-          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o "$RUNNER_TEMP/trivy.tar.gz"
-          echo "${TRIVY_SHA256}  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP/bin" trivy
-          rm -f "$RUNNER_TEMP/trivy.tar.gz"
+          CACHE_BIN="$HOME/.cache/security-scanners/bin"
+          mkdir -p "$CACHE_BIN"
+          if [ ! -x "$CACHE_BIN/trivy" ]; then
+            curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o "$RUNNER_TEMP/trivy.tar.gz"
+            echo "${TRIVY_SHA256}  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$CACHE_BIN" trivy
+            rm -f "$RUNNER_TEMP/trivy.tar.gz"
+          fi
+          cp "$CACHE_BIN/trivy" "$RUNNER_TEMP/bin/trivy"
 
           TRIVY_ARGS=(
             fs .
@@ -417,12 +463,19 @@ jobs:
         run: |
           set -euo pipefail
           CHECKOV_PIN=$(grep -E '^checkov==' "$RUNNER_TEMP/security-tooling/scanners/requirements.txt")
-          python -m pip install --upgrade pip "$CHECKOV_PIN"
+          CHECKOV_VER="${CHECKOV_PIN#checkov==}"
+          CHECKOV_VENV="$HOME/.cache/security-venvs/checkov"
+          if [ ! -x "$CHECKOV_VENV/bin/checkov" ] || [ "$(cat "$CHECKOV_VENV/.installed_version" 2>/dev/null || true)" != "$CHECKOV_VER" ]; then
+            rm -rf "$CHECKOV_VENV"
+            python3 -m venv "$CHECKOV_VENV"
+            "$CHECKOV_VENV/bin/pip" install --no-cache-dir "$CHECKOV_PIN"
+            printf '%s' "$CHECKOV_VER" > "$CHECKOV_VENV/.installed_version"
+          fi
 
           if [ -f ".checkov.yaml" ] || [ -f ".checkov.yml" ]; then
             CFG_FILE=".checkov.yaml"
             [ -f ".checkov.yml" ] && CFG_FILE=".checkov.yml"
-            checkov --config-file "$CFG_FILE" \
+            "$CHECKOV_VENV/bin/checkov" --config-file "$CFG_FILE" \
               --output cli --output sarif \
               --output-file-path console,results/checkov.sarif
           else
@@ -435,7 +488,7 @@ jobs:
             for ex in "${EXCL_ARR[@]}"; do
               [ -n "$ex" ] && args+=(--skip-path "$ex")
             done
-            checkov "${args[@]}"
+            "$CHECKOV_VENV/bin/checkov" "${args[@]}"
           fi
 
       - name: Run Runtime & Base-Image Security Audit
