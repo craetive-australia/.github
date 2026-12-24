@@ -1,4 +1,4 @@
-name: Reusable DAST Scan (OWASP ZAP)
+name: Reusable DAST Scan (OWASP ZAP Automation Framework)
 
 on:
   workflow_call:
@@ -11,8 +11,8 @@ on:
         description: Full HTTPS URL to scan
         required: true
         type: string
-      rules_file:
-        description: Optional relative path to ZAP rules.tsv inside the caller repository
+      plan_file:
+        description: Relative path to a ZAP Automation Framework YAML plan inside the caller repository (auto-generated if omitted)
         required: false
         type: string
         default: ''
@@ -22,12 +22,17 @@ on:
         type: string
         default: 'ghcr.io/zaproxy/zaproxy:nightly'
       cmd_options:
-        description: ZAP CLI options passed to zaproxy/action-full-scan
+        description: Additional ZAP CLI options passed to zaproxy/action-af
         required: false
         type: string
-        default: '-a -j -d -m 5 -z "-config spider.parseSitemapXml=false -config spider.maxChildren=10 -config spider.maxDepth=3 -config spider.processform=false -config spider.postform=false -config client.spider.maxDepth=3 -config client.spider.maxChildren=10 -config client.spider.maxDuration=5 -config scanner.maxRuleDurationInMins=3 -config scanner.maxScanDurationInMins=30"'
+        default: '-addoninstall pscanrulesAlpha -addoninstall ascanrulesAlpha'
+      docker_env_vars:
+        description: Optional newline-separated extra environment variable names to pass to the ZAP container
+        required: false
+        type: string
+        default: ''
       commit_report_mode:
-        description: "Git commit-back behavior: none (artifacts only), latest (rolling full-scan_latest.*), or timestamped"
+        description: "Git commit-back behavior: none (artifacts only) or latest (rolling full-scan_latest.* with stale report pruning)"
         required: false
         type: string
         default: 'none'
@@ -57,10 +62,15 @@ on:
         type: string
         default: 'Drew Eff'
       fail_action:
-        description: Fail the workflow job when ZAP reports alerts
+        description: Fail the workflow job when ZAP exits non-zero (and sets exitStatus errorLevel in the fallback plan)
         required: false
         type: boolean
         default: false
+      fail_risk_level:
+        description: Alert risk threshold for fallback AF plan exitStatus errorLevel (Informational, Low, Medium, High) when fail_action is true
+        required: false
+        type: string
+        default: 'High'
     secrets:
       SMTP_USERNAME:
         description: Optional SMTP username for email delivery
@@ -92,7 +102,7 @@ jobs:
       - name: Checkout Caller Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: ${{ inputs.commit_report_mode != 'none' }}
+          persist-credentials: ${{ inputs.commit_report_mode == 'latest' }}
 
       - name: Generate Timestamp & Resolve Paths
         id: meta
@@ -109,16 +119,195 @@ jobs:
           echo "report_dir=${REPORT_DIR}" >> "$GITHUB_OUTPUT"
           echo "out_dir=${OUT_DIR}" >> "$GITHUB_OUTPUT"
 
-      - name: Run ZAP Full Scan
-        uses: zaproxy/action-full-scan@3c58388149901b9a03b7718852c5ba889646c27c # v0.13.0
+      - name: Prepare ZAP Workspace & Plan
+        id: prepare
+        env:
+          TARGET_NAME: ${{ inputs.target_name }}
+          TARGET_URL: ${{ inputs.target_url }}
+          PLAN_FILE: ${{ inputs.plan_file }}
+          COMMIT_MODE: ${{ inputs.commit_report_mode }}
+          FAIL_ACTION: ${{ inputs.fail_action }}
+          FAIL_RISK_LEVEL: ${{ inputs.fail_risk_level }}
+          EXTRA_ENV_VARS: ${{ inputs.docker_env_vars }}
+        run: |
+          set -euo pipefail
+          case "$COMMIT_MODE" in
+            none|latest)
+              ;;
+            *)
+              echo "::error::Unsupported commit_report_mode '${COMMIT_MODE}'. Use 'none' or 'latest'."
+              exit 1
+              ;;
+          esac
+
+          rm -rf .zap-out .zap-work
+          mkdir -p .zap-out
+          chmod 0777 .zap-out
+
+          if [ -n "$PLAN_FILE" ]; then
+            if [ ! -f "$PLAN_FILE" ]; then
+              echo "::error::ZAP Automation Framework plan file not found: ${PLAN_FILE}"
+              exit 1
+            fi
+            RESOLVED_PLAN="$PLAN_FILE"
+          else
+            mkdir -p .zap-work
+            RESOLVED_PLAN=".zap-work/plan.yaml"
+            python3 - "$RESOLVED_PLAN" <<'PY'
+          import json
+          import os
+          import sys
+
+          out_path = sys.argv[1]
+          target_name = os.environ["TARGET_NAME"]
+          target_url = os.environ["TARGET_URL"]
+          fail_action = os.environ.get("FAIL_ACTION", "false").lower() == "true"
+          fail_risk_level = os.environ.get("FAIL_RISK_LEVEL", "High")
+
+          if fail_action and fail_risk_level not in {"Informational", "Low", "Medium", "High"}:
+              raise SystemExit(f"Unsupported fail_risk_level: {fail_risk_level}")
+
+          def q(val: str) -> str:
+              return json.dumps(val, ensure_ascii=False)
+
+          lines = [
+              "---",
+              "env:",
+              "  contexts:",
+              f"    - name: {q(target_name)}",
+              "      urls:",
+              f"        - {q(target_url)}",
+              "  parameters:",
+              "    failOnError: true",
+              "    failOnWarning: false",
+              "    continueOnFailure: true",
+              "    progressToStdout: true",
+              "  vars:",
+              '    ZAP_REPORT_DIR: "/zap/wrk/.zap-out"',
+              '    ZAP_REPORT_FILE: "full-scan_latest"',
+              "jobs:",
+              "  - type: passiveScan-config",
+              "    parameters:",
+              "      maxAlertsPerRule: 10",
+              "      scanOnlyInScope: true",
+              "      enableTags: false",
+              "      disableAllRules: false",
+              "  - type: spider",
+              "    parameters:",
+              f"      context: {q(target_name)}",
+              f"      url: {q(target_url)}",
+              "      maxDuration: 5",
+              "      maxDepth: 3",
+              "      maxChildren: 10",
+              "      parseSitemapXml: false",
+              "      processForm: false",
+              "      postForm: false",
+              "  - type: spiderClient",
+              "    parameters:",
+              f"      context: {q(target_name)}",
+              f"      url: {q(target_url)}",
+              "      maxDuration: 5",
+              "      maxCrawlDepth: 3",
+              "      maxChildren: 10",
+              "      numberOfBrowsers: 2",
+              '      browserId: "firefox-headless"',
+              '      scopeCheck: "Strict"',
+              "  - type: passiveScan-wait",
+              "    parameters:",
+              "      maxDuration: 10",
+              "  - type: activeScan",
+              "    parameters:",
+              f"      context: {q(target_name)}",
+              "      maxRuleDurationInMins: 3",
+              "      maxScanDurationInMins: 30",
+              "  - type: passiveScan-wait",
+              "    parameters:",
+              "      maxDuration: 5",
+              "  - type: report",
+              "    alwaysRun: true",
+              "    parameters:",
+              '      template: "traditional-html"',
+              '      reportDir: "${ZAP_REPORT_DIR}"',
+              '      reportFile: "${ZAP_REPORT_FILE}"',
+              f"      reportTitle: {q(f'ZAP Scanning Report - {target_name}')}",
+              "      displayReport: false",
+              "    risks:",
+              "      - high",
+              "      - medium",
+              "      - low",
+              "      - info",
+              "    confidences:",
+              "      - confirmed",
+              "      - high",
+              "      - medium",
+              "      - low",
+              "    sites:",
+              f"      - {q(target_url)}",
+              "  - type: report",
+              "    alwaysRun: true",
+              "    parameters:",
+              '      template: "traditional-md"',
+              '      reportDir: "${ZAP_REPORT_DIR}"',
+              '      reportFile: "${ZAP_REPORT_FILE}"',
+              f"      reportTitle: {q(f'ZAP Scanning Report - {target_name}')}",
+              "      displayReport: false",
+              "    risks:",
+              "      - high",
+              "      - medium",
+              "      - low",
+              "      - info",
+              "    confidences:",
+              "      - confirmed",
+              "      - high",
+              "      - medium",
+              "      - low",
+              "    sites:",
+              f"      - {q(target_url)}",
+              "  - type: exitStatus",
+              "    alwaysRun: true",
+              "    parameters:",
+          ]
+          if fail_action:
+              lines.append(f"      errorLevel: {q(fail_risk_level)}")
+          lines.extend([
+              "      okExitValue: 0",
+              "      warnExitValue: 0",
+              "      errorExitValue: 1",
+              "",
+          ])
+
+          with open(out_path, "w", encoding="utf-8") as fh:
+              fh.write("\n".join(lines))
+          PY
+          fi
+
+          echo "plan_file=${RESOLVED_PLAN}" >> "$GITHUB_OUTPUT"
+          {
+            echo "docker_env_vars<<EOF"
+            echo "ZAP_TARGET_NAME"
+            echo "ZAP_TARGET_URL"
+            echo "ZAP_REPORT_DIR"
+            echo "ZAP_REPORT_FILE"
+            if [ -n "$EXTRA_ENV_VARS" ]; then
+              printf '%s\n' "$EXTRA_ENV_VARS" | sed '/^[[:space:]]*$/d'
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run ZAP Automation Framework Plan
+        id: zap
+        continue-on-error: ${{ !inputs.fail_action }}
+        uses: zaproxy/action-af@d186d5d9536d0f1380e5eaa58168432fefc8ed6d # v0.3.0
+        env:
+          ZAP_TARGET_NAME: ${{ inputs.target_name }}
+          ZAP_TARGET_URL: ${{ inputs.target_url }}
+          ZAP_REPORT_DIR: /zap/wrk/.zap-out
+          ZAP_REPORT_FILE: full-scan_latest
         with:
+          plan: ${{ steps.prepare.outputs.plan_file }}
           docker_name: ${{ inputs.docker_image }}
-          target: ${{ inputs.target_url }}
-          rules_file_name: ${{ inputs.rules_file }}
+          docker_env_vars: ${{ steps.prepare.outputs.docker_env_vars }}
           cmd_options: ${{ inputs.cmd_options }}
-          allow_issue_writing: false
-          fail_action: ${{ inputs.fail_action }}
-          artifact_name: "${{ inputs.target_name }}-zap-raw-${{ steps.meta.outputs.datetime }}"
 
       - name: Collect Scan Reports & Write Summary
         if: always()
@@ -126,30 +315,33 @@ jobs:
           TARGET_NAME: ${{ inputs.target_name }}
           TARGET_URL: ${{ inputs.target_url }}
           TIMESTAMP: ${{ steps.meta.outputs.datetime }}
+          PLAN_FILE: ${{ steps.prepare.outputs.plan_file }}
+          ZAP_OUTCOME: ${{ steps.zap.outcome }}
           OUT_DIR: ${{ steps.meta.outputs.out_dir }}
           REPORT_DIR: ${{ steps.meta.outputs.report_dir }}
           COMMIT_MODE: ${{ inputs.commit_report_mode }}
         run: |
           set -euo pipefail
+          HTML_SRC=".zap-out/full-scan_latest.html"
+          MD_SRC=".zap-out/full-scan_latest.md"
           HTML_OUT="${OUT_DIR}/full-scan_${TIMESTAMP}.html"
           MD_OUT="${OUT_DIR}/full-scan_${TIMESTAMP}.md"
 
-          if [ -f report_html.html ]; then
-            cp report_html.html "$HTML_OUT"
+          if [ -f "$HTML_SRC" ]; then
+            cp "$HTML_SRC" "$HTML_OUT"
           fi
-          if [ -f report_md.md ]; then
-            tr -d '\000' < report_md.md > "$MD_OUT"
+          if [ -f "$MD_SRC" ]; then
+            tr -d '\000' < "$MD_SRC" > "$MD_OUT"
           fi
 
-          if [ "$COMMIT_MODE" != "none" ]; then
+          rm -rf .zap-out .zap-work
+
+          if [ "$COMMIT_MODE" = "latest" ]; then
             mkdir -p "$REPORT_DIR"
-            if [ "$COMMIT_MODE" = "latest" ]; then
-              [ -f "$HTML_OUT" ] && cp "$HTML_OUT" "${REPORT_DIR}/full-scan_latest.html"
-              [ -f "$MD_OUT" ] && cp "$MD_OUT" "${REPORT_DIR}/full-scan_latest.md"
-            else
-              [ -f "$HTML_OUT" ] && cp "$HTML_OUT" "${REPORT_DIR}/full-scan_${TIMESTAMP}.html"
-              [ -f "$MD_OUT" ] && cp "$MD_OUT" "${REPORT_DIR}/full-scan_${TIMESTAMP}.md"
-            fi
+            find "$REPORT_DIR" -maxdepth 1 -type f \( -name '*.html' -o -name '*.md' \) \
+              ! -name 'full-scan_latest.html' ! -name 'full-scan_latest.md' -delete
+            [ -f "$HTML_OUT" ] && cp "$HTML_OUT" "${REPORT_DIR}/full-scan_latest.html"
+            [ -f "$MD_OUT" ] && cp "$MD_OUT" "${REPORT_DIR}/full-scan_latest.md"
           fi
 
           {
@@ -157,6 +349,8 @@ jobs:
             echo ""
             echo "- **Target URL:** ${TARGET_URL}"
             echo "- **Timestamp (UTC):** \`${TIMESTAMP}\`"
+            echo "- **AF Plan:** \`${PLAN_FILE}\`"
+            echo "- **ZAP Outcome:** \`${ZAP_OUTCOME}\`"
             echo "- **Commit Mode:** \`${COMMIT_MODE}\`"
             if [ -f "$MD_OUT" ]; then
               echo ""
@@ -178,7 +372,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Commit and Push Report
-        if: always() && inputs.commit_report_mode != 'none'
+        if: always() && inputs.commit_report_mode == 'latest'
         env:
           TARGET_NAME: ${{ inputs.target_name }}
           REPORT_DIR: ${{ steps.meta.outputs.report_dir }}
@@ -186,12 +380,12 @@ jobs:
           set -euo pipefail
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add "$REPORT_DIR"
+          git add -A "$REPORT_DIR"
           if git diff --staged --quiet; then
             echo "No reports changed."
             exit 0
           fi
-          git commit -m "Add ZAP scan report for ${TARGET_NAME}"
+          git commit -m "Update ZAP scan report for ${TARGET_NAME}"
           for attempt in 1 2 3 4 5; do
             git pull --rebase
             if git push; then

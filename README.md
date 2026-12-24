@@ -47,9 +47,20 @@ jobs:
 - `docker_context`: Build context directory for automated container scanning (default `.`).
 - `enable_crypto_cbom`: Run non-blocking Trivy crypto asset CBOM inventory during automated container scanning (default `true`).
 
-### 2. `reusable-dast-zap.yml` — OWASP ZAP Full Scan
+### 2. `reusable-dast-zap.yml` — OWASP ZAP Automation Framework Scan
 
-Parameterised OWASP ZAP DAST workflow supporting 90-day Actions artifacts, GitHub step summaries, optional report commit-back (`none`, `latest`, or `timestamped`), and optional zipped email delivery.
+Parameterised OWASP ZAP Automation Framework DAST workflow powered by `zaproxy/action-af` (defaulting to `ghcr.io/zaproxy/zaproxy:nightly` with `-addoninstall pscanrulesAlpha -addoninstall ascanrulesAlpha` for alpha rule parity). Supports caller-supplied `plan_file` YAML plans (or auto-generates a scoped fallback plan with `spider`, `spiderClient`, `passiveScan-wait`, `activeScan`, False-Positive-filtered HTML/Markdown reports, and `exitStatus`), 90-day Actions artifacts, GitHub step summaries, optional latest-only report commit-back (`none` or `latest`, automatically pruning older `*.html`/`*.md` files so Git commit history archives prior runs), and optional zipped email delivery.
+
+#### Optional Inputs
+- `plan_file`: Relative path to a ZAP Automation Framework YAML plan inside the caller repository (auto-generated when omitted).
+- `docker_image`: OWASP ZAP container image (default `ghcr.io/zaproxy/zaproxy:nightly`).
+- `cmd_options`: Additional ZAP CLI options passed to `zaproxy/action-af` (default `-addoninstall pscanrulesAlpha -addoninstall ascanrulesAlpha`).
+- `docker_env_vars`: Optional newline-separated extra environment variable names to forward into the ZAP container (in addition to `ZAP_TARGET_NAME`, `ZAP_TARGET_URL`, `ZAP_REPORT_DIR`, and `ZAP_REPORT_FILE`).
+- `commit_report_mode`: `none` (default, artifacts only) or `latest` (updates `full-scan_latest.{html,md}` and prunes any older `*.html`/`*.md` files in `report_dir`).
+- `report_dir`: Directory for committed reports (defaults to `targets/<target_name>/reports`).
+- `artifact_retention_days`: Retention period in days for uploaded report artifacts (default `90`).
+- `fail_action`: Fail the workflow job when ZAP exits non-zero (default `false`).
+- `fail_risk_level`: Alert risk threshold (`Informational`, `Low`, `Medium`, `High`) for the auto-generated fallback plan's `exitStatus` when `fail_action` is `true` (default `High`).
 
 ## Composite Actions
 
